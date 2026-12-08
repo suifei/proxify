@@ -22,7 +22,7 @@ proxify http://127.0.0.1:8080 git clone https://github.com/suifei/proxify
 
 - [为什么需要它](#为什么需要它)
 - [安装](#安装)
-- [桌面软件指南](#桌面软件指南)：[ChatGPT](#chatgpt-desktop--codex) · [Gemini](#gemini-桌面版windows) · [Cursor / VS Code](#cursor--vs-code) · [其他 Electron 软件](#其他-electron--chromium-软件) · [做成快捷方式](#做成快捷方式)
+- [桌面软件指南](#桌面软件指南)：[ChatGPT](#chatgpt-desktop--codex) · [Gemini](#gemini-桌面版windows) · [Cursor / VS Code](#cursor--vs-code) · [其他 Electron 软件](#其他-electron--chromium-软件) · [Epic / Grok（macOS）](#epic-games-launcher--grok-botmacos) · [做成快捷方式](#做成快捷方式)
 - [确认真的走了代理](#确认真的走了代理)
 - [常见问题](#常见问题)
 - [命令参考](#命令参考)
@@ -211,6 +211,18 @@ proxify http://127.0.0.1:8080 app:Cursor          # 同上，在 /Applications �
 
 `.app` 里的程序一律按图形程序处理：启动后立即返回、不占终端。想留在前台看它的日志就加 `-w`。
 
+### Epic Games Launcher / Grok Bot（macOS）
+
+```bash
+proxify -s socks5://127.0.0.1:8080 -app epic    # Epic Games Launcher
+proxify -s socks5://127.0.0.1:8080 -app grok    # xAI Grok 桌面版（Grok Bot.app）
+```
+
+- **Grok Bot** 是普通 Electron，和 ChatGPT 同款打法：`--proxy-server=socks5://…` + `ALL_PROXY` 环境变量（部分 Node 后台进程不读命令行，环境变量兜住）。
+- **Epic Games Launcher** 不是 Electron 内核走代理的路子：它的内置代理只认 **HTTP、单横杠、不带 scheme**，自家参数是 `-httpproxy=IP:端口`。proxify 按此注入而不是 Chromium 那套（v2rayN / Clash 的混合端口同时收 HTTP 和 SOCKS5，所以 `-s socks5://…:8080` 与 `-httpproxy=…:8080` 指向同一端口没问题；Epic 自己的流量走 HTTP  CONNECT）。
+- Windows 上的 Epic 同样有效：`proxify --http-proxy http://127.0.0.1:8080 "...\EpicGamesLauncher.exe"`（`--http-proxy` 是通用开关，写在命令前即可，不限于 `-app epic`）。
+- 这三款（ChatGPT / Epic / Grok）退出再启动时才生效新参数：先彻底退出（macOS 用 `osascript -e 'tell application "Grok Bot" to quit'` 或 Cmd+Q；Windows 用托盘退出），proxify 检测到旧实例会照例告警。
+
 ### 做成快捷方式
 
 **Windows** —— 桌面上建一个 `ChatGPT-代理.bat`：
@@ -331,7 +343,7 @@ proxify [options] <proxy_url> -app <name> [args...]
 |---|---|
 | `<url>` | HTTP/HTTPS 代理地址，位置参数，如 `http://127.0.0.1:8080` |
 | `-s <url>` | SOCKS 代理，如 `socks5://127.0.0.1:1080`。可与 HTTP 代理同时给 |
-| `-app <name>` | 启动内置名字对应的软件：`chatgpt`（Windows 商店包 / macOS `.app`），`codex` 为同义词；`gemini`（桌面版，见上）。名字后面的参数原样传给软件。也可写 `-a`、`--app` |
+| `-app <name>` | 启动内置名字对应的软件：`chatgpt`（Windows 商店包 / macOS `.app`），`codex` 为同义词；`gemini`（桌面版，见上）；macOS 还有 `epic`（Epic Games Launcher，`-httpproxy` 打法）与 `grok`（Grok Bot.app）。名字后面的参数原样传给软件。也可写 `-a`、`--app` |
 | `appx:<family>` | 写在 `<command>` 的位置（Windows）：按 PackageFamilyName 启动商店 / MSIX 软件，运行时解析带版本号的 `WindowsApps` 路径 |
 | `latest:<目录>\<exe>` | 写在 `<command>` 的位置（Windows）：展开 `%VAR%`，取 `<目录>` 下版本号最高的子目录里的 `<exe>`（Gemini 的 `app-1.24.1\` 这类自更新布局）；没有版本子目录时用 `<目录>` 里的同名文件 |
 | `app:<Name>`、`*.app` | 写在 `<command>` 的位置（macOS）：`app:Cursor` 在 `/Applications`、`~/Applications` 里找 `Cursor.app`；也可以直接给 `.app` 的路径。主程序取自 `Info.plist` 的 `CFBundleExecutable` |
@@ -340,6 +352,7 @@ proxify [options] <proxy_url> -app <name> [args...]
 | `-w`, `--wait` | 等待目标退出并转发退出码（控制台程序的默认行为） |
 | `--no-flags` | 不追加 `--proxy-server` 等启动参数，只设环境变量 |
 | `--no-hook` | 不修改 Cursor / VS Code 的 JS 入口，也不改写 Gemini 的 `app.asar` |
+| `--http-proxy` | 注入 UE 风格的 `-httpproxy=IP:端口`（去 scheme、去认证信息）而非 Chromium 参数集；Epic 这类只认 HTTP 代理的软件用（`-app epic` 已内置） |
 | `--restore` | 还原对 Gemini 桌面版的补丁（asar 与 exe 钉值），完成后退出：`proxify --restore -app gemini` |
 | `-v` | 启动前打印实际生效的配置 |
 | `-h` | 帮助 |
@@ -456,6 +469,7 @@ Gemini 桌面版用到的：`gemini.google.com`、`accounts.google.com`（登录
 - 新增 `-app gemini`（Windows）：Gemini 桌面版会因 `--proxy-server` 启动参数直接拒启，asar 头又被 exe 内资源钉死哈希，常规注参和环境变量两条路都走不通。现在 proxify 以一致性方式改写 asar（main.js 前缀 hook + 头哈希 + exe 钉值同步），代理经 `appendSwitch` 在应用内部注入。`--restore -app gemini` 完整还原。
 - 新增 `latest:<目录>\<exe>` 目标写法（Windows）：解析 `%VAR%` 后取版本号最高的版本子目录里的程序，适配 Gemini `app-<版本>\` 这类每次更新换路径的安装布局。
 - `--no-hook` 同时跳过 Gemini 的 asar 改写。
+- macOS 新增 `-app epic`（Epic Games Launcher：内置代理只认 HTTP，改注入 `-httpproxy=IP:端口`）与 `-app grok`（Grok Bot.app，普通 Electron 打法）；通用开关 `--http-proxy` 让任何路径的程序都能走这套参数。
 - 钉值同步带重试（应对应用刚退出时杀软占用 exe），失败自动回滚 asar；`--restore` 先同步钉值再动 asar、失败保留补丁——任何时刻 asar 与钉值都一致，Gemini 保证可启动。配合 `latest:` 的版本目录自动跟随，Gemini 自更新后无需任何手工操作。
 
 **1.5.0**

@@ -1741,33 +1741,62 @@ static int gemini_restore(const gemini_ctx *g)
 }
 #endif /* _WIN32 || __APPLE__ */
 
-/* -app <name>: short names for apps whose real target nobody can remember. */
-static const struct { const char *name; const char *target; } kApps[] = {
+/* -app <name>: short names for apps whose real target nobody can remember.
+ * flags: PXF_HTTPPROXY injects the Unreal-style "-httpproxy=host:port"
+ * (Epic Games Launcher: its built-in proxy is HTTP-only, single dash, no
+ * scheme — point it at a mixed HTTP/SOCKS port) instead of the Chromium set. */
+#define PXF_HTTPPROXY 1
+
+typedef struct { const char *name; const char *target; int flags; } app_entry;
+
+static const app_entry kApps[] = {
 #ifdef _WIN32
-    { "chatgpt", "appx:OpenAI.Codex_2p2nqsd0c76g0" },
-    { "codex",   "appx:OpenAI.Codex_2p2nqsd0c76g0" },
+    { "chatgpt", "appx:OpenAI.Codex_2p2nqsd0c76g0", 0 },
+    { "codex",   "appx:OpenAI.Codex_2p2nqsd0c76g0", 0 },
     /* Real binary sits in %LOCALAPPDATA%\Google\Gemini\app-<ver>\Gemini.exe,
      * below a launcher that has no Chromium markers. */
-    { "gemini",  "latest:%LOCALAPPDATA%\\Google\\Gemini\\Gemini.exe" },
+    { "gemini",  "latest:%LOCALAPPDATA%\\Google\\Gemini\\Gemini.exe", 0 },
 #elif defined(__APPLE__)
     /* Same Electron package as on Windows (com.openai.codex); older installs
      * carry it as Codex.app. */
-    { "chatgpt", "app:ChatGPT|Codex" },
-    { "codex",   "app:Codex|ChatGPT" },
-    { "gemini",  "app:Gemini" },
+    { "chatgpt", "app:ChatGPT|Codex", 0 },
+    { "codex",   "app:Codex|ChatGPT", 0 },
+    { "gemini",  "app:Gemini", 0 },
+    /* UE launcher: bundle is registered as "Epic Games Launcher.app". */
+    { "epic",    "app:Epic Games Launcher", PXF_HTTPPROXY },
+    /* xAI's Electron desktop app ("Grok Bot.app"). */
+    { "grok",    "app:Grok Bot|Grok", 0 },
 #endif
-    { NULL, NULL }
+    { NULL, NULL, 0 }
 };
 
-static const char *app_target(const char *name)
+static const app_entry *app_find(const char *name)
 {
     int i;
 
     for (i = 0; kApps[i].name; i++) {
         if (token_eq(name, strlen(name), kApps[i].name, strlen(kApps[i].name)))
-            return kApps[i].target;
+            return &kApps[i];
     }
     return NULL;
+}
+
+/* "scheme://[user:pass@]host[:port][/path]" -> "host[:port]" */
+static void proxy_hostport(const char *url, char *out, size_t n)
+{
+    const char *p = url ? strstr(url, "://") : NULL;
+    const char *host, *at, *end;
+
+    out[0] = '\0';
+    if (!url || !url[0])
+        return;
+    p = p ? p + 3 : url;
+    at = strrchr(p, '@');
+    host = at ? at + 1 : p;
+    end = host;
+    while (*end && *end != '/' && *end != '?')
+        end++;
+    snprintf(out, n, "%.*s", (int)(end - host), host);
 }
 
 static int has_flag_prefix(int argc, char **argv, int start, const char *prefix)
@@ -1811,12 +1840,14 @@ static void usage(void)
         "  <url>           HTTP/HTTPS proxy (positional, before -s or command)\n"
         "  -s <url>        SOCKS proxy\n"
         "  -app <name>     Launch a known app instead of <command>: chatgpt, codex,\n"
-        "                  gemini\n"
+        "                  gemini, epic, grok\n"
         "  -n <hosts>      Extra bypass hosts (loopback is always included:\n"
         "                  " DEFAULT_NO_PROXY ")\n"
         "  -g, --gui       Desktop mode: detach and inject browser proxy flags\n"
         "  -w, --wait      Wait for the process (default for console programs)\n"
         "  --no-flags      Do not append Chromium proxy flags (--proxy-server, --disable-http2, ...)\n"
+        "  --http-proxy    Append UE-style -httpproxy=host:port (Epic Games Launcher)\n"
+        "                  instead of the Chromium flag set (put before the command)\n"
         "  --no-hook       Do not patch Cursor/VS Code JS or the Gemini asar\n"
         "  --restore       Undo the Gemini patch (asar + integrity pin) and exit\n"
         "  -v              Show proxy settings before launching\n"
@@ -1862,6 +1893,7 @@ int main(int argc, char *argv[])
     int from_app = 0;
     int restore_only = 0;
     int is_gemini = 0;
+    int app_flags = 0;
 #if defined(_WIN32) || defined(__APPLE__)
     gemini_ctx gmx;
     memset(&gmx, 0, sizeof(gmx));
@@ -1890,6 +1922,8 @@ int main(int argc, char *argv[])
             no_flags = 1;
         } else if (strcmp(argv[i], "--no-hook") == 0) {
             no_hook = 1;
+        } else if (strcmp(argv[i], "--http-proxy") == 0) {
+            app_flags |= PXF_HTTPPROXY;
         } else if (strcmp(argv[i], "--restore") == 0) {
             restore_only = 1;
         } else if (strcmp(argv[i], "-s") == 0) {
@@ -1897,11 +1931,11 @@ int main(int argc, char *argv[])
             socks_proxy = argv[i];
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "-app") == 0 ||
                    strcmp(argv[i], "--app") == 0) {
-            const char *target;
+            const app_entry *ae;
             int k;
             if (++i >= argc) { fprintf(stderr, "proxify: -app requires a name\n"); return 1; }
-            target = app_target(argv[i]);
-            if (!target) {
+            ae = app_find(argv[i]);
+            if (!ae) {
                 fprintf(stderr, "proxify: unknown app '%s'. Known:", argv[i]);
                 for (k = 0; kApps[k].name; k++)
                     fprintf(stderr, " %s", kApps[k].name);
@@ -1909,7 +1943,8 @@ int main(int argc, char *argv[])
                 return 1;
             }
             /* The name becomes the command; anything after it goes to the app. */
-            argv[i] = (char *)target;
+            argv[i] = (char *)ae->target;
+            app_flags |= ae->flags;
             from_app = 1;
             cmd_start = i;
             break;
@@ -2031,20 +2066,29 @@ int main(int argc, char *argv[])
     if (force_wait)
         detach = 0;
 
-    inject_argv = !no_flags && !is_gemini && (force_gui || is_chrome);
+    inject_argv = !no_flags && !is_gemini &&
+                  ((app_flags & PXF_HTTPPROXY) || force_gui || is_chrome);
     proxy_switch[0] = '\0';
     bypass_switch[0] = '\0';
     quic_switch[0] = '\0';
     http2_switch[0] = '\0';
     if (inject_argv) {
-        if (!has_flag_prefix(argc, argv, cmd_start, "--proxy-server"))
-            snprintf(proxy_switch, sizeof(proxy_switch), "--proxy-server=%s", proxy_server);
-        if (bypass[0] && !has_flag_prefix(argc, argv, cmd_start, "--proxy-bypass-list"))
-            snprintf(bypass_switch, sizeof(bypass_switch), "--proxy-bypass-list=%s", bypass);
-        if (!has_flag_prefix(argc, argv, cmd_start, "--disable-quic"))
-            snprintf(quic_switch, sizeof(quic_switch), "--disable-quic");
-        if (!has_flag_prefix(argc, argv, cmd_start, "--disable-http2"))
-            snprintf(http2_switch, sizeof(http2_switch), "--disable-http2");
+        if (app_flags & PXF_HTTPPROXY) {
+            /* Epic-style: one UE switch, "host:port" without scheme. */
+            char hostport[512];
+            proxy_hostport(proxy_server, hostport, sizeof(hostport));
+            if (hostport[0] && !has_flag_prefix(argc, argv, cmd_start, "-httpproxy"))
+                snprintf(proxy_switch, sizeof(proxy_switch), "-httpproxy=%s", hostport);
+        } else {
+            if (!has_flag_prefix(argc, argv, cmd_start, "--proxy-server"))
+                snprintf(proxy_switch, sizeof(proxy_switch), "--proxy-server=%s", proxy_server);
+            if (bypass[0] && !has_flag_prefix(argc, argv, cmd_start, "--proxy-bypass-list"))
+                snprintf(bypass_switch, sizeof(bypass_switch), "--proxy-bypass-list=%s", bypass);
+            if (!has_flag_prefix(argc, argv, cmd_start, "--disable-quic"))
+                snprintf(quic_switch, sizeof(quic_switch), "--disable-quic");
+            if (!has_flag_prefix(argc, argv, cmd_start, "--disable-http2"))
+                snprintf(http2_switch, sizeof(http2_switch), "--disable-http2");
+        }
         if (!proxy_switch[0] && !bypass_switch[0] && !quic_switch[0] && !http2_switch[0])
             inject_argv = 0;
     }
