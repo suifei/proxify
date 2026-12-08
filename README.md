@@ -148,6 +148,14 @@ proxify.exe http://127.0.0.1:8080 -app gemini
 
 `inject = (none)` 是对的：这家软件传不了参数，代理由 asar 里的 hook 注入。
 
+**Gemini 更新之后怎么办。** 它的更新器和 ChatGPT 的商店包不同：新版本会装进一个新的 `app-<版本号>\` 目录，守护进程（Omaha 系）随后**清理旧版本目录**——实测装个假版本号就能骗它把老目录整个删掉，所以补丁绝不能只存在一份硬编码路径里。这里的向前兼容靠三层：
+
+1. **每次启动重新定位**：`-app gemini` / `latest:` 永远取版本号最高的 `app-*` 目录，补丁（`app.asar.pxorig` 备份、钉值）是按目录各存一份的——更新器装了新目录，下次点快捷方式就是给新目录完整打一遍补丁，老目录被它清理也无所谓。
+2. **预检查全部只读，失败即放弃改动**：asar 魔数、main.js 条目解析、SHA256 单块布局，任何一步不认识（比如未来版本改了 asar 结构或哈希布局）就原样启动，行为和今天没装 proxify 一样，不会把应用写坏。
+3. **写完必须收尾到一致态**：exe 刚被杀时常被杀软短暂占用，钉值同步内置 5 次重试；仍失败则**回滚 asar、删掉备份**——asar 与钉值在任何时刻都保持一致，Gemini 至多「没上代理」，绝不会 FATAL 打不开。`--restore` 同理：先把钉值写回再动 asar，写不回就保留补丁与备份并提示重试，不留半状态。
+
+两个已知边界：① 重装 / 大版本走安装器时（`GeminiSetup.exe`，Omaha 系的 GoogleUpdater），它认「系统代理」而不认环境变量——如果直连不通，装的时候临时开一下系统代理，装完关掉；② 打过补丁的 `Gemini.exe` 会被 Windows 显示为签名无效（钉值就嵌在签名的保护区里），运行不受影响，介意的话 `--restore` 即还原。
+
 ### Cursor / VS Code
 
 ```bat
@@ -448,6 +456,7 @@ Gemini 桌面版用到的：`gemini.google.com`、`accounts.google.com`（登录
 - 新增 `-app gemini`（Windows）：Gemini 桌面版会因 `--proxy-server` 启动参数直接拒启，asar 头又被 exe 内资源钉死哈希，常规注参和环境变量两条路都走不通。现在 proxify 以一致性方式改写 asar（main.js 前缀 hook + 头哈希 + exe 钉值同步），代理经 `appendSwitch` 在应用内部注入。`--restore -app gemini` 完整还原。
 - 新增 `latest:<目录>\<exe>` 目标写法（Windows）：解析 `%VAR%` 后取版本号最高的版本子目录里的程序，适配 Gemini `app-<版本>\` 这类每次更新换路径的安装布局。
 - `--no-hook` 同时跳过 Gemini 的 asar 改写。
+- 钉值同步带重试（应对应用刚退出时杀软占用 exe），失败自动回滚 asar；`--restore` 先同步钉值再动 asar、失败保留补丁——任何时刻 asar 与钉值都一致，Gemini 保证可启动。配合 `latest:` 的版本目录自动跟随，Gemini 自更新后无需任何手工操作。
 
 **1.5.0**
 - 适配 macOS 版 ChatGPT：它已换成和 Windows 相同的 Electron 包，但内核框架改名为 `Codex Framework.framework`，旧版识别不到，没有注入 `--proxy-server`。现在按 `Contents/Frameworks/*.framework` 里的 Chromium 资源文件识别，不再依赖框架名字。

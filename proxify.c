@@ -43,6 +43,7 @@
   #include <limits.h>
   #include <fcntl.h>
   #include <unistd.h>
+  #include <time.h>
   #include <dirent.h>
   #include <sys/stat.h>
   #include <sys/types.h>
@@ -1280,9 +1281,20 @@ static void sha256_mem(const unsigned char *p, size_t len, char hex[65])
     sha256_final(&c, hex);
 }
 
-/* Replace the first occurrence of a 64-char hex string in a big file (in place).
- * Chunked scan; the last 63 bytes of every pass are kept so a match cannot
+/* Chunked scan; the last 63 bytes of every pass are kept so a match cannot
  * hide on a block edge. Returns 1 patched, 0 not found. */
+static void px_msleep(int ms)
+{
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
 static int replace_hex_in_file(const char *path, const char *old_hex, const char *new_hex)
 {
     FILE *f = fopen(path, "r+b");
@@ -1319,6 +1331,22 @@ static int replace_hex_in_file(const char *path, const char *old_hex, const char
         fwrite(new_hex, 1, 64, f);
     fclose(f);
     return found >= 0;
+}
+
+/* Pin sync with a few retries: treat "the file already carries `to_hex`" as
+ * success too, so re-runs after a partial failure converge instead of
+ * deadlocking on a needle the previous attempt already replaced. */
+static int repin_with_retry(const char *path, const char *from_hex, const char *to_hex)
+{
+    int tries;
+
+    for (tries = 0; tries < 5; tries++) {
+        if (replace_hex_in_file(path, from_hex, to_hex) ||
+            replace_hex_in_file(path, to_hex, to_hex))
+            return 1;
+        px_msleep(400);
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1605,10 +1633,21 @@ static int gemini_patch(const gemini_ctx *g, int verbose)
         return -1;
     }
 
-    /* Re-pin the new header hash in the exe (or Info.plist). */
-    if (!replace_hex_in_file(g->pin, old_hex, new_hex) &&
-        !replace_hex_in_file(g->pin, new_hex, new_hex)) {
-        fprintf(stderr, "[proxify] WARNING: patched asar but found no integrity pin in %s\n", g->pin);
+    /* Sync the pinned header hash in the exe (or Info.plist) with retries —
+     * a just-killed app can hold its exe open for a moment (AV scans).
+     * If the pin cannot be synced, undo everything: Gemini must always be
+     * left in a state where asar and pin agree, even if a future update
+     * changes the layout and this routine stops understanding it. */
+    if (!repin_with_retry(g->pin, old_hex, new_hex)) {
+        if (copy_file(g->bak, g->asar)) {
+            remove(g->bak);
+            fprintf(stderr, "[proxify] WARNING: cannot sync integrity pin in %s; "
+                    "Gemini left unpatched\n", g->pin);
+        } else {
+            fprintf(stderr, "[proxify] WARNING: cannot sync integrity pin in %s; "
+                    "quit Gemini and re-run --restore (backup kept: %s)\n",
+                    g->pin, g->bak);
+        }
         free(data);
         return -1;
     }
@@ -1643,6 +1682,7 @@ static int gemini_restore(const gemini_ctx *g)
         sha256_mem(bdata + 16, jl, bak_hex);
         fclose(f);
         f = fopen(g->asar, "rb");
+        cur_hex[0] = '\0';
         if (f) {
             unsigned int cjl;
             unsigned char *cdata = NULL;
@@ -1654,33 +1694,40 @@ static int gemini_restore(const gemini_ctx *g)
                     fseek(f, 0, SEEK_SET);
                     if (fread(cdata, 1, (size_t)clen, f) == (size_t)clen)
                         sha256_mem(cdata + 16, cjl, cur_hex);
-                    else
-                        cur_hex[0] = 0;
                     free(cdata);
                 }
             }
             fclose(f);
-            f = NULL;
-            if (cur_hex[0] && !replace_hex_in_file(g->pin, cur_hex, bak_hex) &&
-                strcmp(cur_hex, bak_hex) != 0)
-                fprintf(stderr, "[proxify] WARNING: integrity pin not found in %s\n", g->pin);
-            {
-                FILE *src = fopen(g->bak, "rb");
-                FILE *dst = fopen(g->asar, "wb");
-                ok = src && dst;
-                if (ok) {
-                    unsigned char *rd = (unsigned char *)malloc((size_t)blen);
-                    ok = rd && fread(rd, 1, (size_t)blen, src) == (size_t)blen &&
-                         fwrite(rd, 1, (size_t)blen, dst) == (size_t)blen;
-                    free(rd);
-                }
-                if (src) fclose(src);
-                if (dst) fclose(dst);
+        }
+        /* Pin first, asar second: if the exe is busy we abort with every-
+         * thing still consistent (patched asar + patched pin). */
+        if (cur_hex[0] && strcmp(cur_hex, bak_hex) != 0 &&
+            !repin_with_retry(g->pin, cur_hex, bak_hex)) {
+            fprintf(stderr, "[proxify] WARNING: cannot sync integrity pin in %s; "
+                    "quit Gemini (tray) and retry --restore\n", g->pin);
+            free(bdata);
+            return 0;
+        }
+        {
+            FILE *src = fopen(g->bak, "rb");
+            FILE *dst = fopen(g->asar, "wb");
+            ok = src && dst;
+            if (ok) {
+                unsigned char *rd = (unsigned char *)malloc((size_t)blen);
+                ok = rd && fread(rd, 1, (size_t)blen, src) == (size_t)blen &&
+                     fwrite(rd, 1, (size_t)blen, dst) == (size_t)blen;
+                free(rd);
             }
-            if (ok)
-                remove(g->bak);
+            if (src) fclose(src);
+            if (dst) fclose(dst);
+        }
+        if (ok) {
+            remove(g->bak);
         } else {
-            fprintf(stderr, "[proxify] WARNING: cannot read %s\n", g->asar);
+            fprintf(stderr, "[proxify] WARNING: cannot write %s; backup kept: %s\n",
+                    g->asar, g->bak);
+            if (cur_hex[0] && strcmp(cur_hex, bak_hex) != 0)
+                repin_with_retry(g->pin, bak_hex, cur_hex);
         }
         free(bdata);
     } else {
