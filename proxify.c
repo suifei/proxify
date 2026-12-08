@@ -6,6 +6,7 @@
  *   proxify -s <socks_url> <command> [args...]
  *   proxify -g <proxy_url> <desktop_app.exe>
  *   proxify <proxy_url> -app chatgpt
+ *   proxify <proxy_url> -app gemini
  *   proxify <proxy_url> /Applications/Cursor.app      (macOS bundle)
  *   proxify -n <hosts> <proxy_url> <command> [args...]
  *
@@ -53,7 +54,7 @@
 #endif
 #endif
 
-#define VERSION "1.5.0"
+#define VERSION "1.6.0"
 #define DEFAULT_NO_PROXY "localhost,127.0.0.1,::1"
 #define HOOK_MARKER "PROXIFY_NODE_HOOK"
 
@@ -472,6 +473,101 @@ static int resolve_appx(const char *family, char *out, size_t n)
         rel[i] = (p[i] == '/') ? '\\' : p[i];
     rel[i] = '\0';
     return path_join(out, n, root, rel) && file_exists(out);
+}
+
+/* Self-updating installers (Google Gemini) put the real Electron binary in a
+ * versioned subdirectory ("app-1.24.1") next to a small launcher exe. The
+ * launcher's folder holds no Chromium marker files, so wrapping it injects
+ * nothing, and naming the versioned path in a shortcut breaks on every update.
+ * "latest:<dir>\<exe>" expands %VARS% in <dir>, then picks <exe> from the
+ * highest-versioned subdirectory of <dir>; if no versioned directory has it,
+ * falls back to the copy directly in <dir>. */
+static int trailing_version(const char *name, char *out, size_t n)
+{
+    const char *end = name + strlen(name), *p = end;
+
+    while (p > name && ((p[-1] >= '0' && p[-1] <= '9') || p[-1] == '.'))
+        p--;
+    if (p == end || end[-1] < '0' || end[-1] > '9')
+        return 0;
+    if ((size_t)(end - p) >= n)
+        return 0;
+    memcpy(out, p, (size_t)(end - p));
+    out[end - p] = '\0';
+    return 1;
+}
+
+static int cmp_version(const char *a, const char *b)
+{
+    while (*a || *b) {
+        long va = 0, vb = 0;
+
+        while (*a >= '0' && *a <= '9')
+            va = va * 10 + (*a++ - '0');
+        while (*b >= '0' && *b <= '9')
+            vb = vb * 10 + (*b++ - '0');
+        if (va != vb)
+            return va < vb ? -1 : 1;
+        if (*a == '.')
+            a++;
+        if (*b == '.')
+            b++;
+    }
+    return 0;
+}
+
+static int resolve_latest(const char *spec, char *out, size_t n)
+{
+    char expanded[MAX_PATH * 2], vroot[MAX_PATH * 2], dir[MAX_PATH * 2];
+    char cand[MAX_PATH * 2], best[MAX_PATH * 2], ver[64], bestver[64];
+    WIN32_FIND_DATAA fd;
+    HANDLE find;
+    char *slash;
+    const char *exe;
+    int have_best = 0;
+
+    if (ExpandEnvironmentStringsA(spec, expanded, sizeof(expanded)) == 0 ||
+        expanded[0] == '\0' || strlen(expanded) >= sizeof(expanded))
+        return 0;
+    slash = strrchr(expanded, '\\');
+    if (!slash)
+        slash = strrchr(expanded, '/');
+    if (!slash || slash == expanded || !slash[1])
+        return 0;
+    *slash = '\0';
+    snprintf(vroot, sizeof(vroot), "%s", expanded);
+    exe = slash + 1;
+
+    if (snprintf(dir, sizeof(dir), "%s\\*", vroot) < (int)sizeof(dir)) {
+        find = FindFirstFileA(dir, &fd);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                    fd.cFileName[0] == '.')
+                    continue;
+                if (!trailing_version(fd.cFileName, ver, sizeof(ver)))
+                    continue;
+                if (snprintf(dir, sizeof(dir), "%s\\%s", vroot, fd.cFileName) >= (int)sizeof(dir))
+                    continue;
+                if (!path_join(cand, sizeof(cand), dir, exe) || !file_exists(cand) ||
+                    (GetFileAttributesA(cand) & FILE_ATTRIBUTE_DIRECTORY))
+                    continue;
+                if (!have_best || cmp_version(ver, bestver) > 0) {
+                    have_best = 1;
+                    snprintf(best, sizeof(best), "%s", cand);
+                    snprintf(bestver, sizeof(bestver), "%s", ver);
+                }
+            } while (FindNextFileA(find, &fd));
+            FindClose(find);
+        }
+    }
+    if (have_best)
+        return snprintf(out, n, "%s", best) < (int)n;
+
+    if (snprintf(cand, sizeof(cand), "%s\\%s", vroot, exe) < (int)sizeof(cand) &&
+        file_exists(cand) && !(GetFileAttributesA(cand) & FILE_ATTRIBUTE_DIRECTORY))
+        return snprintf(out, n, "%s", cand) < (int)n;
+    return 0;
 }
 #endif
 
@@ -1060,16 +1156,558 @@ static int inject_vscode_node_hook(const char *exe, const char *argv0, int verbo
     return patched;
 }
 
+#if defined(_WIN32) || defined(__APPLE__) || defined(PROXIFY_TESTING)
+/* ---------------------------------------------------------------------------
+ * SHA-256 and small helpers (C99 only, no libc extensions).
+ * ------------------------------------------------------------------------- */
+typedef struct { unsigned int h[8]; unsigned long long bits; unsigned int n; unsigned char buf[64]; } sha256_ctx;
+
+static void *px_memmem(const void *h_, size_t hl, const void *n_, size_t nl)
+{
+    const unsigned char *h = (const unsigned char *)h_, *n = (const unsigned char *)n_;
+    size_t i;
+
+    if (!nl)
+        return (void *)h;
+    for (i = 0; i + nl <= hl; i++)
+        if (h[i] == n[0] && memcmp(h + i, n, nl) == 0)
+            return (void *)(h + i);
+    return NULL;
+}
+
+static unsigned int sha_ror(unsigned int x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_compress(sha256_ctx *c, const unsigned char *p)
+{
+    static const unsigned int K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    unsigned int w[64], a, b, cc, d, e, f, g, h;
+    int i;
+    for (i = 0; i < 16; i++)
+        w[i] = ((unsigned int)p[i * 4] << 24) | ((unsigned int)p[i * 4 + 1] << 16) |
+               ((unsigned int)p[i * 4 + 2] << 8) | (unsigned int)p[i * 4 + 3];
+    for (; i < 64; i++) {
+        unsigned int x = w[i - 15], y = w[i - 2];
+        w[i] = (sha_ror(x, 7) ^ sha_ror(x, 18) ^ (x >> 3)) + w[i - 7] +
+               (sha_ror(y, 17) ^ sha_ror(y, 19) ^ (y >> 10)) + w[i - 16];
+    }
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3];
+    e = c->h[4]; f = c->h[5]; g = c->h[6]; h = c->h[7];
+    for (i = 0; i < 64; i++) {
+        unsigned int t1 = h + (sha_ror(e, 6) ^ sha_ror(e, 11) ^ sha_ror(e, 25)) +
+                          ((e & f) ^ (~e & g)) + K[i] + w[i];
+        unsigned int t2 = (sha_ror(a, 2) ^ sha_ror(a, 13) ^ sha_ror(a, 22)) +
+                          ((a & b) ^ (a & cc) ^ (b & cc));
+        h = g; g = f; f = e; e = d + t1;
+        d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+}
+
+static void sha256_init(sha256_ctx *c)
+{
+    c->h[0] = 0x6a09e667u; c->h[1] = 0xbb67ae85u; c->h[2] = 0x3c6ef372u; c->h[3] = 0xa54ff53au;
+    c->h[4] = 0x510e527fu; c->h[5] = 0x9b05688cu; c->h[6] = 0x1f83d9abu; c->h[7] = 0x5be0cd19u;
+    c->bits = 0; c->n = 0;
+}
+
+static void sha256_feed(sha256_ctx *c, const unsigned char *p, size_t len)
+{
+    while (len) {
+        size_t take = 64 - c->n;
+        if (take > len) take = len;
+        memcpy(c->buf + c->n, p, take);
+        c->n += (unsigned int)take; p += take; len -= take;
+        if (c->n == 64) { sha256_compress(c, c->buf); c->n = 0; }
+    }
+}
+
+static void sha256_update(sha256_ctx *c, const unsigned char *p, size_t len)
+{
+    c->bits += (unsigned long long)len * 8;
+    sha256_feed(c, p, len);
+}
+
+static void sha256_final(sha256_ctx *c, char hex[65])
+{
+    unsigned char tail[64];
+    unsigned int i;
+    unsigned int n = c->n;
+    unsigned long long bits = c->bits;
+
+    /* Padding is fed through sha256_feed so it never skews the length field. */
+    memset(tail, 0, sizeof(tail));
+    tail[0] = 0x80;
+    if (n <= 55) {
+        size_t padlen = (size_t)(56 - n);
+        for (i = 0; i < 8; i++)
+            tail[padlen + i] = (unsigned char)(bits >> (56 - 8 * i));
+        sha256_feed(c, tail, padlen + 8);
+    } else {
+        sha256_feed(c, tail, (size_t)(64 - n));
+        memset(tail, 0, sizeof(tail));
+        for (i = 0; i < 8; i++)
+            tail[56 + i] = (unsigned char)(bits >> (56 - 8 * i));
+        sha256_feed(c, tail, 64);
+    }
+    for (i = 0; i < 8; i++) {
+        static const char hx[] = "0123456789abcdef";
+        int b;
+        for (b = 0; b < 4; b++) {
+            unsigned int byte = c->h[i] >> (24 - 8 * b);
+            hex[i * 8 + b * 2]     = hx[(byte >> 4) & 0xF];
+            hex[i * 8 + b * 2 + 1] = hx[byte & 0xF];
+        }
+    }
+    hex[64] = '\0';
+}
+
+/* SHA-256 of a memory buffer, lowercase hex. */
+static void sha256_mem(const unsigned char *p, size_t len, char hex[65])
+{
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, p, len);
+    sha256_final(&c, hex);
+}
+
+/* Replace the first occurrence of a 64-char hex string in a big file (in place).
+ * Chunked scan; the last 63 bytes of every pass are kept so a match cannot
+ * hide on a block edge. Returns 1 patched, 0 not found. */
+static int replace_hex_in_file(const char *path, const char *old_hex, const char *new_hex)
+{
+    FILE *f = fopen(path, "r+b");
+    unsigned char *buf;
+    const size_t cap = 1u << 20;
+    long pos = 0, found = -1;     /* pos = file offset of buf[0] */
+    size_t total = 0;             /* valid bytes in buf */
+
+    if (!f)
+        return 0;
+    buf = (unsigned char *)malloc(cap);
+    if (!buf) { fclose(f); return 0; }
+    for (;;) {
+        size_t i, got, keep;
+        if (fseek(f, pos + (long)total, SEEK_SET) != 0)
+            break;
+        got = fread(buf + total, 1, cap - total, f);
+        total += got;
+        for (i = 0; i + 64 <= total; i++) {
+            size_t k; int same = 1;
+            for (k = 0; k < 64; k++)
+                if (buf[i + k] != (unsigned char)old_hex[k]) { same = 0; break; }
+            if (same) { found = pos + (long)i; break; }
+        }
+        if (found >= 0 || got == 0)
+            break;
+        keep = total < 63 ? total : 63;
+        memmove(buf, buf + total - keep, keep);
+        pos += (long)(total - keep);
+        total = keep;
+    }
+    free(buf);
+    if (found >= 0 && fseek(f, found, SEEK_SET) == 0)
+        fwrite(new_hex, 1, 64, f);
+    fclose(f);
+    return found >= 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Google Gemini desktop (Electron, Windows): the app refuses to start when
+ * --proxy-server is on its command line (a [security] guard in main.js exits
+ * with code 1), ignores proxy env vars like all Chromium, and ships the
+ * OnlyLoadAppFromAsar fuse plus a SHA-256 pin of the asar header in a custom
+ * "INTEGRITY/ELECTRONASAR" PE resource, so NODE_OPTIONS and resources/app/
+ * workarounds are dead ends too.
+ *
+ * proxify therefore patches the install: main.js inside app.asar gets the
+ * small hook below prepended (its content moves to the end of the archive,
+ * other entries keep their offsets), and the pinned header hash in the exe is
+ * rewritten so the native integrity check still passes. The hook turns the
+ * proxy env vars proxify sets into app.commandLine.appendSwitch("proxy-server"...)
+ * at the earliest possible moment, i.e. exactly what the banned switch would
+ * have done. Without proxy env vars the hook is inert, so a normal launch
+ * behaves exactly like before. The original asar is kept as app.asar.pxorig;
+ * --restore undoes everything.
+ * ------------------------------------------------------------------------- */
+#define GEMINI_MARK "/*PROXIFY_GEMINI_HOOK*/"
+
+static const char kGeminiHookJs[] =
+    GEMINI_MARK "\n"
+    "(function(){try{\n"
+    "if(process.type&&process.type!==\"browser\")return;\n"
+    "var el=require(\"electron\");if(!el||!el.app||!el.app.commandLine)return;\n"
+    "var proxy=process.env.HTTPS_PROXY||process.env.HTTP_PROXY||process.env.ALL_PROXY;if(!proxy)return;\n"
+    "var no=process.env.NO_PROXY||process.env.no_proxy||\"\";\n"
+    "el.app.commandLine.appendSwitch(\"proxy-server\",proxy);\n"
+    "if(no)el.app.commandLine.appendSwitch(\"proxy-bypass-list\",no.split(\",\").join(\";\"));\n"
+    "el.app.commandLine.appendSwitch(\"disable-quic\");el.app.commandLine.appendSwitch(\"disable-http2\");\n"
+    "if(process.env.PROXIFY_HOOK_DEBUG){try{require(\"fs\").appendFileSync((process.env.TEMP||process.env.TMP||\"/tmp\")+\"/proxify-gemini-hook.log\",\"[\"+new Date().toISOString()+\"] hook ran; proxy=\"+proxy+\"\\n\");}catch(e){}}\n"
+    "}catch(e){}})();\n";
+
+typedef struct {
+    char asar[EXE_PATH_MAX];      /* resources/app.asar */
+    char bak[EXE_PATH_MAX];       /* resources/app.asar.pxorig */
+    char pin[EXE_PATH_MAX];       /* exe (Windows) / Info.plist (macOS) */
+    int  ok;
+} gemini_ctx;
+
+/* Recognize a Gemini install from the resolved binary and derive the layout. */
+static int gemini_ctx_of(const char *exe, gemini_ctx *g)
+{
+    char dir[EXE_PATH_MAX], marker[EXE_PATH_MAX];
+    memset(g, 0, sizeof(*g));
+    path_dirname(exe, dir, sizeof(dir));
+#ifdef _WIN32
+    if (path_join(marker, sizeof(marker), dir, "GEMINI_BUILD_INFO.txt") && file_exists(marker)) {
+        if (!path_join(g->asar, sizeof(g->asar), dir, "resources\\app.asar")) return 0;
+        if (snprintf(g->pin, sizeof(g->pin), "%s", exe) >= (int)sizeof(g->pin)) return 0;
+    } else {
+        return 0;
+    }
+#elif defined(__APPLE__)
+    if (strstr(dir, ".app/Contents/MacOS")) {
+        char contents[EXE_PATH_MAX];
+        path_dirname(dir, contents, sizeof(contents));
+        if (!path_join(marker, sizeof(marker), contents, "Resources/GEMINI_BUILD_INFO.txt") ||
+            !file_exists(marker))
+            return 0;
+        if (!path_join(g->asar, sizeof(g->asar), contents, "Resources/app.asar")) return 0;
+        if (!path_join(g->pin, sizeof(g->pin), contents, "Info.plist")) return 0;
+    } else {
+        return 0;
+    }
+#else
+    (void)g; (void)dir; (void)marker;
+    return 0;
+#endif
+    if (snprintf(g->bak, sizeof(g->bak), "%s.pxorig", g->asar) >= (int)sizeof(g->bak))
+        return 0;
+    g->ok = file_exists(g->asar);
+    return g->ok;
+}
+
+/* Locate the "main.js" entry span inside an asar header. */
+static int asar_find_main_entry(const char *json, size_t len, size_t *start, size_t *end)
+{
+    const char *p = (const char *)px_memmem(json, len, "\"main.js\":{", len < 11 ? len : 11);
+    size_t i, depth = 0;
+    if (!p)
+        return 0;
+    *start = (size_t)(p - json) + strlen("\"main.js\":");
+    for (i = *start; i < len; i++) {
+        if (json[i] == '{') depth++;
+        else if (json[i] == '}') {
+            depth--;
+            if (depth == 0) { *end = i + 1; return 1; }
+        }
+    }
+    return 0;
+}
+
+static int asar_field_u(const char *entry, size_t len, const char *key, unsigned long *out)
+{
+    const char *p = (const char *)px_memmem(entry, len, key, strlen(key));
+    unsigned long v = 0;
+    const char *q;
+
+    if (!p)
+        return 0;
+    q = p + strlen(key);
+    while (q < entry + len && *q == '"')
+        q++;
+    if (!(q < entry + len && *q >= '0' && *q <= '9'))
+        return 0;
+    while (q < entry + len && *q >= '0' && *q <= '9')
+        v = v * 10 + (unsigned long)(*q++ - '0');
+    *out = v;
+    return 1;
+}
+
+/* Result: 1 patched/already patched, 0 not applicable, -1 failed (warning). */
+static int gemini_patch(const gemini_ctx *g, int verbose)
+{
+    FILE *f;
+    unsigned char *data = NULL;
+    long flen;
+    unsigned int hs, jl;
+    char *json, *new_json = NULL;
+    size_t estart, eend, elen;
+    unsigned long size0 = 0, off0 = 0, blocksz = 4194304;
+    size_t shim_len = strlen(kGeminiHookJs);
+    unsigned char *orig = NULL;
+    char old_hex[65], new_hex[65];
+    long data0_start;
+    size_t data0_len, json_cap, nl, njson_len;
+    int exec_flag, have_integrity, alg_ok;
+    int rc = -1;
+
+    if (verbose)
+        set_env("PROXIFY_HOOK_DEBUG", "1");
+
+    f = fopen(g->asar, "rb");
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0 || (flen = ftell(f)) < 16 ||
+        fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    data = (unsigned char *)malloc((size_t)flen);
+    if (!data || fread(data, 1, (size_t)flen, f) != (size_t)flen) { free(data); fclose(f); return -1; }
+    fclose(f);
+
+    if (memcmp(data, "\x04\x00\x00\x00", 4) != 0) { free(data); return 0; }
+    memcpy(&hs, data + 4, 4);
+    memcpy(&jl, data + 12, 4);
+    if (8 + (long)hs + 64 > flen || jl > (unsigned int)flen - 16) { free(data); return 0; }
+    json = (char *)data + 16;
+    data0_start = 16 + (long)hs - 8;   /* = 8 + hs */
+    data0_len = (size_t)flen - (size_t)data0_start;
+
+    if (!asar_find_main_entry(json, jl, &estart, &eend)) { free(data); return 0; }
+    elen = eend - estart;
+
+    /* Already patched? The current entry then points at content whose first
+     * bytes are the hook marker, and that content lives inside the archive. */
+    {
+        unsigned long cur_off = 0, cur_size = 0;
+        asar_field_u(json + estart, elen, "\"size\":", &cur_size);
+        asar_field_u(json + estart, elen, "\"offset\":\"", &cur_off);
+        if (cur_size > shim_len && (size_t)cur_off + cur_size <= data0_len &&
+            memcmp(data + data0_start + cur_off, GEMINI_MARK, strlen(GEMINI_MARK)) == 0) {
+            fprintf(stderr, "[proxify] gemini      = asar already patched\n");
+            free(data);
+            return 1;
+        }
+    }
+
+    if (!asar_field_u(json + estart, elen, "\"size\":", &size0) ||
+        !asar_field_u(json + estart, elen, "\"offset\":\"", &off0) ||
+        (size_t)off0 + size0 > data0_len) {
+        free(data);
+        return 0;
+    }
+    orig = data + data0_start + off0;
+
+    have_integrity = asar_field_u(json + estart, elen, "\"blockSize\":", &blocksz);
+    alg_ok = !have_integrity ||
+             ((const char *)px_memmem(json + estart, elen, "\"algorithm\":\"SHA256\"",
+                                      strlen("\"algorithm\":\"SHA256\"")) != NULL);
+    if (!alg_ok || size0 > blocksz) {
+        fprintf(stderr, "[proxify] WARNING: gemini main.js integrity layout unsupported\n");
+        free(data);
+        return -1;
+    }
+
+    /* Backup the current (unpatched) asar. */
+    {
+        FILE *b = fopen(g->bak, "wb");
+        int wrote = b != NULL;
+        if (wrote)
+            wrote = fwrite(data, 1, (size_t)flen, b) == (size_t)flen;
+        if (b) fclose(b);
+        if (!wrote) {
+            fprintf(stderr, "[proxify] WARNING: cannot write %s\n", g->bak);
+            free(data);
+            return -1;
+        }
+    }
+
+    /* New header: only the main.js entry is rewritten; the patched content is
+     * appended after the existing data, so no other offset moves. */
+    sha256_mem((const unsigned char *)json, jl, old_hex);
+    json_cap = jl + shim_len + 256;
+    new_json = (char *)malloc(json_cap);
+    if (!new_json) { free(data); return -1; }
+    memcpy(new_json, json, estart);
+    {
+        char *np = new_json + estart;
+        exec_flag = px_memmem(json + estart, elen, "\"executable\":true", 17) != NULL;
+        np += snprintf(np, json_cap - (size_t)(np - new_json),
+                       "{\"size\":%lu,\"offset\":\"%lu\"",
+                       (unsigned long)(shim_len + size0), (unsigned long)data0_len);
+        if (have_integrity)
+            np += snprintf(np, json_cap - (size_t)(np - new_json),
+                           ",\"integrity\":{\"algorithm\":\"SHA256\",\"hash\":\"%s\",\"blockSize\":%lu,\"blocks\":[\"%s\"]}",
+                           "0000000000000000000000000000000000000000000000000000000000000000",
+                           (unsigned long)blocksz,
+                           "0000000000000000000000000000000000000000000000000000000000000000");
+        if (exec_flag)
+            np += snprintf(np, json_cap - (size_t)(np - new_json), ",\"executable\":true");
+        np += snprintf(np, json_cap - (size_t)(np - new_json), "}");
+        nl = (size_t)(np - new_json);
+        memcpy(np, json + eend, jl - eend);
+        njson_len = nl + (jl - eend);
+    }
+    /* Fix the placeholder hashes, inside the main.js entry only — every other
+     * file in the header carries its own "hash" field. */
+    {
+        char *p = (char *)px_memmem(new_json + estart, nl - estart, "\"hash\":\"", 8);
+        char content_hash[65];
+        sha256_ctx c;
+        sha256_init(&c);
+        sha256_update(&c, (const unsigned char *)kGeminiHookJs, shim_len);
+        sha256_update(&c, orig, size0);
+        sha256_final(&c, content_hash);
+        if (!p) {
+            fprintf(stderr, "[proxify] WARNING: patched asar entry lost its hash field\n");
+            free(new_json);
+            free(data);
+            return -1;
+        }
+        {
+            size_t at = (size_t)(p - new_json) + 8;
+            memcpy(new_json + at, content_hash, 64);
+            p = (char *)px_memmem(new_json + at, njson_len - at, "\"blocks\":[\"", 12);
+            if (p) {
+                at = (size_t)(p - new_json) + 12;
+                memcpy(new_json + at, content_hash, 64);
+            }
+        }
+    }
+    sha256_mem((const unsigned char *)new_json, njson_len, new_hex);
+
+    {
+        unsigned int padn = (unsigned int)((4 - njson_len % 4) % 4);
+        unsigned int nhs = 8 + (unsigned int)njson_len + padn;
+        unsigned int u8 = 4 + (unsigned int)njson_len + padn;
+        size_t dstart = 8 + (size_t)nhs;
+        size_t total = dstart + data0_len + shim_len + size0;
+        unsigned char *out = (unsigned char *)malloc(total);
+        f = NULL;
+        if (!out) { free(new_json); free(data); return -1; }
+        memcpy(out, "\x04\x00\x00\x00", 4);
+        memcpy(out + 4, &nhs, 4);
+        memcpy(out + 8, &u8, 4);
+        { unsigned int njl = (unsigned int)njson_len; memcpy(out + 12, &njl, 4); }
+        memcpy(out + 16, new_json, njson_len);
+        memset(out + 16 + njson_len, 0, padn);
+        memcpy(out + dstart, data + data0_start, data0_len);
+        memcpy(out + dstart + data0_len, kGeminiHookJs, shim_len);
+        memcpy(out + dstart + data0_len + shim_len, orig, size0);
+        f = fopen(g->asar, "wb");
+        rc = f && fwrite(out, 1, total, f) == total;
+        if (f) fclose(f);
+        free(out);
+    }
+    free(new_json);
+
+    if (!rc) {
+        fprintf(stderr, "[proxify] WARNING: cannot write %s\n", g->asar);
+        free(data);
+        return -1;
+    }
+
+    /* Re-pin the new header hash in the exe (or Info.plist). */
+    if (!replace_hex_in_file(g->pin, old_hex, new_hex) &&
+        !replace_hex_in_file(g->pin, new_hex, new_hex)) {
+        fprintf(stderr, "[proxify] WARNING: patched asar but found no integrity pin in %s\n", g->pin);
+        free(data);
+        return -1;
+    }
+    fprintf(stderr, "[proxify] gemini      = patched %s\n", g->asar);
+    free(data);
+    return 1;
+}
+
+/* Undo gemini_patch(): asar from backup, pin hex back. */
+static int gemini_restore(const gemini_ctx *g)
+{
+    FILE *f = fopen(g->bak, "rb");
+    long blen;
+    unsigned char *bdata;
+    unsigned int jl;
+    char bak_hex[65], cur_hex[65];
+    int ok = 0;
+
+    if (!f) {
+        fprintf(stderr, "[proxify] gemini      = no %s, nothing to restore\n", g->bak);
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (blen = ftell(f)) < 16 ||
+        fseek(f, 12, SEEK_SET) != 0 || fread(&jl, 4, 1, f) != 1 ||
+        16 + (long)jl > blen) {
+        fclose(f);
+        fprintf(stderr, "[proxify] WARNING: %s is not a readable asar\n", g->bak);
+        return 0;
+    }
+    bdata = (unsigned char *)malloc((size_t)blen);
+    if (bdata && fseek(f, 0, SEEK_SET) == 0 && fread(bdata, 1, (size_t)blen, f) == (size_t)blen) {
+        sha256_mem(bdata + 16, jl, bak_hex);
+        fclose(f);
+        f = fopen(g->asar, "rb");
+        if (f) {
+            unsigned int cjl;
+            unsigned char *cdata = NULL;
+            long clen = 0;
+            if (fseek(f, 0, SEEK_END) == 0 && (clen = ftell(f)) >= 16) {
+                fseek(f, 12, SEEK_SET);
+                if (fread(&cjl, 4, 1, f) == 1 && 16 + (long)cjl <= clen &&
+                    (cdata = (unsigned char *)malloc((size_t)clen)) != NULL) {
+                    fseek(f, 0, SEEK_SET);
+                    if (fread(cdata, 1, (size_t)clen, f) == (size_t)clen)
+                        sha256_mem(cdata + 16, cjl, cur_hex);
+                    else
+                        cur_hex[0] = 0;
+                    free(cdata);
+                }
+            }
+            fclose(f);
+            f = NULL;
+            if (cur_hex[0] && !replace_hex_in_file(g->pin, cur_hex, bak_hex) &&
+                strcmp(cur_hex, bak_hex) != 0)
+                fprintf(stderr, "[proxify] WARNING: integrity pin not found in %s\n", g->pin);
+            {
+                FILE *src = fopen(g->bak, "rb");
+                FILE *dst = fopen(g->asar, "wb");
+                ok = src && dst;
+                if (ok) {
+                    unsigned char *rd = (unsigned char *)malloc((size_t)blen);
+                    ok = rd && fread(rd, 1, (size_t)blen, src) == (size_t)blen &&
+                         fwrite(rd, 1, (size_t)blen, dst) == (size_t)blen;
+                    free(rd);
+                }
+                if (src) fclose(src);
+                if (dst) fclose(dst);
+            }
+            if (ok)
+                remove(g->bak);
+        } else {
+            fprintf(stderr, "[proxify] WARNING: cannot read %s\n", g->asar);
+        }
+        free(bdata);
+    } else {
+        if (f) fclose(f);
+        free(bdata);
+        fprintf(stderr, "[proxify] WARNING: cannot read backup %s\n", g->bak);
+    }
+    if (ok)
+        fprintf(stderr, "[proxify] gemini      = restored %s\n", g->asar);
+    return ok;
+}
+#endif /* _WIN32 || __APPLE__ */
+
 /* -app <name>: short names for apps whose real target nobody can remember. */
 static const struct { const char *name; const char *target; } kApps[] = {
 #ifdef _WIN32
     { "chatgpt", "appx:OpenAI.Codex_2p2nqsd0c76g0" },
     { "codex",   "appx:OpenAI.Codex_2p2nqsd0c76g0" },
+    /* Real binary sits in %LOCALAPPDATA%\Google\Gemini\app-<ver>\Gemini.exe,
+     * below a launcher that has no Chromium markers. */
+    { "gemini",  "latest:%LOCALAPPDATA%\\Google\\Gemini\\Gemini.exe" },
 #elif defined(__APPLE__)
     /* Same Electron package as on Windows (com.openai.codex); older installs
      * carry it as Codex.app. */
     { "chatgpt", "app:ChatGPT|Codex" },
     { "codex",   "app:Codex|ChatGPT" },
+    { "gemini",  "app:Gemini" },
 #endif
     { NULL, NULL }
 };
@@ -1125,13 +1763,15 @@ static void usage(void)
         "Options:\n"
         "  <url>           HTTP/HTTPS proxy (positional, before -s or command)\n"
         "  -s <url>        SOCKS proxy\n"
-        "  -app <name>     Launch a known app instead of <command>: chatgpt, codex\n"
+        "  -app <name>     Launch a known app instead of <command>: chatgpt, codex,\n"
+        "                  gemini\n"
         "  -n <hosts>      Extra bypass hosts (loopback is always included:\n"
         "                  " DEFAULT_NO_PROXY ")\n"
         "  -g, --gui       Desktop mode: detach and inject browser proxy flags\n"
         "  -w, --wait      Wait for the process (default for console programs)\n"
         "  --no-flags      Do not append Chromium proxy flags (--proxy-server, --disable-http2, ...)\n"
-        "  --no-hook       Do not patch Cursor/VS Code JS to proxy Node http2\n"
+        "  --no-hook       Do not patch Cursor/VS Code JS or the Gemini asar\n"
+        "  --restore       Undo the Gemini patch (asar + integrity pin) and exit\n"
         "  -v              Show proxy settings before launching\n"
         "  -h              Show this help\n\n"
         "Desktop / browser-kernel apps (Electron, CEF, Chromium, WebView2, Qt):\n"
@@ -1141,13 +1781,16 @@ static void usage(void)
         "  Fully Quit the app first (single-instance otherwise ignores new flags).\n"
         "  Windows Store apps: use appx:<PackageFamilyName> as the command, e.g.\n"
         "  appx:OpenAI.Codex_2p2nqsd0c76g0 (ChatGPT). Survives app updates.\n"
+        "  Apps that relayout per update (Google Gemini): latest:<dir>\\<exe> picks\n"
+        "  <exe> from the newest versioned subdirectory of <dir> (env vars allowed).\n"
         "  macOS: the command may be a bundle (/Applications/Cursor.app) or\n"
         "  app:<Name> (app:Cursor). Never `open -a`: it drops env and flags.\n\n"
         "Examples:\n"
         "  proxify http://127.0.0.1:8080 curl https://example.com\n"
         "  proxify -n \"10.0.0.0/8,.corp.local\" http://127.0.0.1:8080 app.exe\n"
         "  proxify -g http://127.0.0.1:8081 Antigravity.exe\n"
-        "  proxify http://127.0.0.1:8080 -app chatgpt\n");
+        "  proxify http://127.0.0.1:8080 -app chatgpt\n"
+        "  proxify http://127.0.0.1:8080 -app gemini\n");
 }
 
 int main(int argc, char *argv[])
@@ -1170,6 +1813,12 @@ int main(int argc, char *argv[])
     int detach = 0;
     int resolved_ok = 0;
     int from_app = 0;
+    int restore_only = 0;
+    int is_gemini = 0;
+#if defined(_WIN32) || defined(__APPLE__)
+    gemini_ctx gmx;
+    memset(&gmx, 0, sizeof(gmx));
+#endif
     char resolved[EXE_PATH_MAX];
     char workdir[EXE_PATH_MAX];
     char no_proxy[2048];
@@ -1194,6 +1843,8 @@ int main(int argc, char *argv[])
             no_flags = 1;
         } else if (strcmp(argv[i], "--no-hook") == 0) {
             no_hook = 1;
+        } else if (strcmp(argv[i], "--restore") == 0) {
+            restore_only = 1;
         } else if (strcmp(argv[i], "-s") == 0) {
             if (++i >= argc) { fprintf(stderr, "proxify: -s requires an argument\n"); return 1; }
             socks_proxy = argv[i];
@@ -1241,7 +1892,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (!http_proxy && !socks_proxy) {
+    if (!http_proxy && !socks_proxy && !restore_only) {
         fprintf(stderr, "proxify: no proxy specified\n");
         usage();
         return 1;
@@ -1251,8 +1902,10 @@ int main(int argc, char *argv[])
     proxy_server = pick_proxy_server(http_proxy, socks_proxy);
     to_bypass_list(no_proxy, bypass, sizeof(bypass));
 
-    set_proxy_env(http_proxy, socks_proxy, no_proxy);
-    set_browser_proxy_env(proxy_server, bypass);
+    if (http_proxy || socks_proxy) {
+        set_proxy_env(http_proxy, socks_proxy, no_proxy);
+        set_browser_proxy_env(proxy_server, bypass);
+    }
 
 #ifdef _WIN32
     if (strncmp(argv[cmd_start], "appx:", 5) == 0) {
@@ -1264,6 +1917,14 @@ int main(int argc, char *argv[])
             return 127;
         }
         argv[cmd_start] = appx_exe;
+    } else if (strncmp(argv[cmd_start], "latest:", 7) == 0) {
+        static char ver_exe[EXE_PATH_MAX];
+        if (!resolve_latest(argv[cmd_start] + 7, ver_exe, sizeof(ver_exe))) {
+            fprintf(stderr, "proxify: no current install found for '%s'\n",
+                    argv[cmd_start] + 7);
+            return 127;
+        }
+        argv[cmd_start] = ver_exe;
     }
 #elif defined(__APPLE__)
     {
@@ -1294,6 +1955,28 @@ int main(int argc, char *argv[])
         if (is_vscode && !no_hook)
             inject_vscode_node_hook(resolved, argv[0], verbose);
     }
+#if defined(_WIN32) || defined(__APPLE__)
+    if (resolved_ok)
+        is_gemini = gemini_ctx_of(resolved, &gmx);
+    if (restore_only) {
+        if (!resolved_ok) {
+            fprintf(stderr, "proxify: --restore: command not found\n");
+            return 127;
+        }
+        if (!is_gemini) {
+            fprintf(stderr, "proxify: --restore: %s is not a Gemini desktop install\n",
+                    resolved);
+            return 1;
+        }
+        return gemini_restore(&gmx) ? 0 : 1;
+    }
+    if (is_gemini) {
+        if (no_hook)
+            fprintf(stderr, "[proxify] gemini      = patch skipped (--no-hook)\n");
+        else
+            gemini_patch(&gmx, verbose);
+    }
+#endif
     if (force_gui)
         is_gui = 1;
 
@@ -1301,7 +1984,7 @@ int main(int argc, char *argv[])
     if (force_wait)
         detach = 0;
 
-    inject_argv = !no_flags && (force_gui || is_chrome);
+    inject_argv = !no_flags && !is_gemini && (force_gui || is_chrome);
     proxy_switch[0] = '\0';
     bypass_switch[0] = '\0';
     quic_switch[0] = '\0';

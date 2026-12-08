@@ -36,3 +36,5 @@ desktop.ini
 *.log
 *.tmp
 *~
+
+.tmp_*

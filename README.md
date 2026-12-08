@@ -3,12 +3,13 @@
 > 给**任意一个程序**挂上代理，连同它的子进程、孙进程一起 —— **不碰 Windows / macOS 的系统全局代理**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](https://github.com/suifei/proxify/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.6.0-blue.svg)](https://github.com/suifei/proxify/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#安装)
 [![Build](https://github.com/suifei/proxify/actions/workflows/release.yml/badge.svg)](https://github.com/suifei/proxify/actions/workflows/release.yml)
 
 ```bash
 proxify http://127.0.0.1:8080 -app chatgpt                 # ChatGPT Desktop / Codex
+proxify http://127.0.0.1:8080 -app gemini                  # Google Gemini 桌面版
 proxify http://127.0.0.1:8080 "D:\cursor\Cursor.exe"       # Cursor、VS Code 等桌面软件
 proxify http://127.0.0.1:8080 git clone https://github.com/suifei/proxify
 ```
@@ -21,7 +22,7 @@ proxify http://127.0.0.1:8080 git clone https://github.com/suifei/proxify
 
 - [为什么需要它](#为什么需要它)
 - [安装](#安装)
-- [桌面软件指南](#桌面软件指南)：[ChatGPT](#chatgpt-desktop--codex) · [Cursor / VS Code](#cursor--vs-code) · [其他 Electron 软件](#其他-electron--chromium-软件) · [做成快捷方式](#做成快捷方式)
+- [桌面软件指南](#桌面软件指南)：[ChatGPT](#chatgpt-desktop--codex) · [Gemini](#gemini-桌面版windows) · [Cursor / VS Code](#cursor--vs-code) · [其他 Electron 软件](#其他-electron--chromium-软件) · [做成快捷方式](#做成快捷方式)
 - [确认真的走了代理](#确认真的走了代理)
 - [常见问题](#常见问题)
 - [命令参考](#命令参考)
@@ -116,6 +117,36 @@ proxify.exe http://127.0.0.1:8080 appx:OpenAI.Codex_2p2nqsd0c76g0
 # 查 PackageFamilyName
 Get-AppxPackage *关键字* | select Name, PackageFamilyName
 ```
+
+### Gemini 桌面版（Windows）
+
+```bat
+proxify.exe http://127.0.0.1:8080 -app gemini
+```
+
+它也是 Electron 套壳，但比 ChatGPT 多三道锁，常规路子全被堵死：
+
+- 主程序在 `%LOCALAPPDATA%\Google\Gemini\app-<版本号>\Gemini.exe`，快捷方式里的 `Gemini.exe` 只是个不带内核特征文件的小启动器——对启动器传参没用，写死 `app-<版本号>` 又每升级就失效（`-app gemini` 自动找最高版本目录，`latest:<目录>\<exe>` 是同款写法的通用版）；
+- main.js 开头有防篡改检查：命令行里出现 `--proxy-server`、`--proxy-pac-url`、`--host-resolver-rules` 等「调试 / 改网络 / 注入」开关**直接退出**（日志：`refusing to start ... (switch: --proxy-server)`）。环境变量则和所有 Chromium 一样被无视；
+- 安装目录开着 `OnlyLoadAppFromAsar`，`resources/app/` 放不进去；asar 头的 SHA-256 被钉在 Gemini.exe 的 `INTEGRITY/ELECTRONASAR` 资源里，改一个字节就 `FATAL: Integrity check failed`（实测：`NODE_OPTIONS` 注入也会被打包版 Electron 吞掉）。
+
+所以 proxify 做一次「满足完整性规则的换血」：main.js 前缀一小段 hook（把代理环境变量翻译成 `appendSwitch("proxy-server")`——Chromium 读自己的命令行，黑名单只看得见进程 argv）；hook 后的内容追加到归档末尾，条目 offset/size/块哈希、头哈希、exe 里的钉值全部重算。原文件先备份为 `app.asar.pxorig`。
+
+- 只动 `%LOCALAPPDATA%` 下的安装，不需要管理员；
+- 没有代理环境变量时 hook 完全惰性，正常双击的行为和没打过补丁一样；开机自启动的实例走你环境里的 `HTTPS_PROXY`，同样上代理；
+- 软件自动更新出新 `app-<版本>` 目录后，再用 proxify 启动一次即可（补丁按目录各打一份）；
+- 想还原：`proxify.exe --restore -app gemini`（asar 与钉值一起回去）；
+- 代价：钉值改动会让这个 `Gemini.exe` 的 Authenticode 校验显示「无效签名」。Windows 运行程序时不查这个签名，实测功能一切正常。
+
+`-v` 应该看到：
+
+```
+[proxify] target     = C:\Users\<you>\AppData\Local\Google\Gemini\app-1.24.1\Gemini.exe
+[proxify] gemini      = patched ...\app-1.24.1\resources\app.asar
+[proxify] inject     = (none)
+```
+
+`inject = (none)` 是对的：这家软件传不了参数，代理由 asar 里的 hook 注入。
 
 ### Cursor / VS Code
 
@@ -292,14 +323,16 @@ proxify [options] <proxy_url> -app <name> [args...]
 |---|---|
 | `<url>` | HTTP/HTTPS 代理地址，位置参数，如 `http://127.0.0.1:8080` |
 | `-s <url>` | SOCKS 代理，如 `socks5://127.0.0.1:1080`。可与 HTTP 代理同时给 |
-| `-app <name>` | 启动内置名字对应的软件：`chatgpt`（Windows 商店包 / macOS `.app`），`codex` 为同义词。名字后面的参数原样传给软件。也可写 `-a`、`--app` |
+| `-app <name>` | 启动内置名字对应的软件：`chatgpt`（Windows 商店包 / macOS `.app`），`codex` 为同义词；`gemini`（桌面版，见上）。名字后面的参数原样传给软件。也可写 `-a`、`--app` |
 | `appx:<family>` | 写在 `<command>` 的位置（Windows）：按 PackageFamilyName 启动商店 / MSIX 软件，运行时解析带版本号的 `WindowsApps` 路径 |
+| `latest:<目录>\<exe>` | 写在 `<command>` 的位置（Windows）：展开 `%VAR%`，取 `<目录>` 下版本号最高的子目录里的 `<exe>`（Gemini 的 `app-1.24.1\` 这类自更新布局）；没有版本子目录时用 `<目录>` 里的同名文件 |
 | `app:<Name>`、`*.app` | 写在 `<command>` 的位置（macOS）：`app:Cursor` 在 `/Applications`、`~/Applications` 里找 `Cursor.app`；也可以直接给 `.app` 的路径。主程序取自 `Info.plist` 的 `CFBundleExecutable` |
 | `-n <hosts>` | **追加**绕过代理的主机，同时作用于 `NO_PROXY` 和 `--proxy-bypass-list`。回环地址永远包含在内 |
 | `-g`, `--gui` | 桌面模式：启动后立即返回，并强制注入浏览器内核参数 |
 | `-w`, `--wait` | 等待目标退出并转发退出码（控制台程序的默认行为） |
 | `--no-flags` | 不追加 `--proxy-server` 等启动参数，只设环境变量 |
-| `--no-hook` | 不修改 Cursor / VS Code 的 JS 入口 |
+| `--no-hook` | 不修改 Cursor / VS Code 的 JS 入口，也不改写 Gemini 的 `app.asar` |
+| `--restore` | 还原对 Gemini 桌面版的补丁（asar 与 exe 钉值），完成后退出：`proxify --restore -app gemini` |
 | `-v` | 启动前打印实际生效的配置 |
 | `-h` | 帮助 |
 
@@ -344,6 +377,7 @@ proxify http://proxy:8080  App.exe
 - **Windows**：读 PE 头判断子系统。控制台程序等待并转发退出码；图形程序以 `DETACHED_PROCESS` 启动后立即返回，且不继承 proxify 的输出管道，所以 `proxify ... | findstr` 或在脚本里捕获输出都不会被卡住。
 - **Unix / macOS**：直接 `execvp` 替换自身，内存里不留包装进程。`-g` 或目标在 `.app` 里时先 `fork` + `setsid()`，终端立刻归还。macOS 上用 libproc（`proc_listallpids` / `proc_pidpath`，libSystem 自带）检查目标是否已在运行。
 - **商店软件**：通过 kernel32 的 `GetPackagesByPackageFamily` / `GetPackagePathByFullName` 查安装目录，再从 `AppxManifest.xml` 取主程序。运行时动态查找这两个函数，不增加任何头文件和链接依赖。
+- **Gemini 桌面版**：命令行黑名单 + asar 头钉值 + `OnlyLoadAppFromAsar` 三重封锁下，唯一不破坏完整性的通道是 asar 内容本身。proxify 把 hook 前缀过的 main.js 追加到归档末尾，改写该条目的 offset/size/块哈希，重算头哈希并同步 exe 资源里的钉值（`latest:` 负责跟着版本目录走）。原始归档备份为 `app.asar.pxorig`，`--restore` 一键还原。
 
 Node hook 的源码是 [`proxify-hook.js`](proxify-hook.js)，由 `_gen_hook_inc.py` 转成 C 字符串 `proxify-hook.inc` 编进可执行文件。开发时把 `proxify-hook.js` 放在 proxify 旁边，会优先使用这份外部文件，改 hook 不用重新编译。
 
@@ -404,9 +438,16 @@ https://*.google
 
 ChatGPT / Codex 用到的：`chatgpt.com`、`*.chatgpt.com`、`*.openai.com`、`*.oaistatic.com`、`*.oaiusercontent.com`，以及语音用到的若干 Azure 媒体服务器（以纯 IP 出现，规则里按 IP 段或用全局模式处理）。
 
+Gemini 桌面版用到的：`gemini.google.com`、`accounts.google.com`（登录）、`cloudcode-pa.googleapis.com`、`generativelanguage.googleapis.com`（推理 API）、`*.clearcut.io` 可不代理。
+
 ---
 
 ## 更新记录
+
+**1.6.0**
+- 新增 `-app gemini`（Windows）：Gemini 桌面版会因 `--proxy-server` 启动参数直接拒启，asar 头又被 exe 内资源钉死哈希，常规注参和环境变量两条路都走不通。现在 proxify 以一致性方式改写 asar（main.js 前缀 hook + 头哈希 + exe 钉值同步），代理经 `appendSwitch` 在应用内部注入。`--restore -app gemini` 完整还原。
+- 新增 `latest:<目录>\<exe>` 目标写法（Windows）：解析 `%VAR%` 后取版本号最高的版本子目录里的程序，适配 Gemini `app-<版本>\` 这类每次更新换路径的安装布局。
+- `--no-hook` 同时跳过 Gemini 的 asar 改写。
 
 **1.5.0**
 - 适配 macOS 版 ChatGPT：它已换成和 Windows 相同的 Electron 包，但内核框架改名为 `Codex Framework.framework`，旧版识别不到，没有注入 `--proxy-server`。现在按 `Contents/Frameworks/*.framework` 里的 Chromium 资源文件识别，不再依赖框架名字。
