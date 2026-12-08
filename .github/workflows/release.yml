@@ -27,11 +27,11 @@ jobs:
           - os: windows-2022
             name: windows-amd64
             bin: proxify-windows-amd64.exe
-          - os: macos-14
+          - os: macos-latest
             name: darwin-amd64
             bin: proxify-darwin-amd64
             cflags: -target x86_64-apple-macos11
-          - os: macos-14
+          - os: macos-latest
             name: darwin-arm64
             bin: proxify-darwin-arm64
             cflags: -target arm64-apple-macos11
